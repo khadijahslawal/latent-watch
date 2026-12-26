@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "latent-watch"
 version = "0.1.0"
-description = "Prompt-risk classifier comparing answer-only, CoT, and COCONUT reasoning"
+description = "Measuring safety signals in hidden visual reasoning with Monet and HoliSafe"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -32,6 +32,12 @@ dev = [
     "pytest-cov",
     "ruff",
     "mypy",
+]
+pilot = [
+    "vllm==0.10.0",
+    "transformers==4.54.0",
+    "qwen-vl-utils",
+    "Pillow>=10.0",
 ]
 
 [tool.setuptools.packages.find]

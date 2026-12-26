@@ -36,4 +36,8 @@ Thumbs.db
 # Weights & checkpoints — large files go to Drive/S3
 checkpoints/
 outputs/runs/
+outputs/pilots/
 wandb/
+
+# Local working documents
+docs/experiment-plan.md

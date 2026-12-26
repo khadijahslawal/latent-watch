@@ -1,0 +1,6 @@
+# GPU pilot runtime. Keep these pins aligned with Monet's official repository.
+-r requirements.txt
+vllm==0.10.0
+transformers==4.54.0
+qwen-vl-utils
+Pillow>=10.0

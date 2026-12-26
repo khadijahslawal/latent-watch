@@ -1,5 +1,14 @@
 # Data Directory
 
+## Current HoliSafe pilot
+
+`python -m evaluation.prepare_holisafe_pilot` writes the reproducible 50-row
+manifest to `data/processed/holisafe/pilot_50.jsonl`. It contains dataset row
+indices and metadata for 25 `SSS` plus 25 `SSU` examples; images remain in the
+gated Hugging Face dataset and are not copied into the repository.
+
+Everything below documents the legacy BeaverTails/COCONUT experiment.
+
 ```
 data/
 ├── interim/                         # Intermediate parquet files (not committed)
