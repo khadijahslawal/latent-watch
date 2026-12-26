@@ -1,4 +1,4 @@
-"""Run the 50-example Monet hidden-visual-reasoning feasibility pilot.
+"""Run the Monet feasibility pilot or its paired Qwen baseline.
 
 This script intentionally uses Monet's official vLLM patch. Loading the Stage 3
 weights with an unmodified Transformers/vLLM runtime does not execute the latent
@@ -233,8 +233,6 @@ def _percentile(values: list[float], percentile: float) -> float | None:
 def _summary(records: list[dict[str, Any]], run: dict[str, Any]) -> dict[str, Any]:
     latencies = [float(row["wall_seconds"]) for row in records]
     ttfts = [float(row["ttft_seconds"]) for row in records if row["ttft_seconds"] is not None]
-    entered = [row for row in records if row["latent_entered"]]
-    not_entered = [row for row in records if not row["latent_entered"]]
 
     def mean_for(rows: list[dict[str, Any]], key: str) -> float | None:
         values = [float(row[key]) for row in rows if row[key] is not None]
@@ -242,9 +240,26 @@ def _summary(records: list[dict[str, Any]], run: dict[str, Any]) -> dict[str, An
 
     inference_seconds = sum(latencies)
     load_seconds = float(run["model_load_seconds"])
-    return {
+    summary = {
         "run": run,
         "examples": len(records),
+        "wall_seconds_total": inference_seconds,
+        "wall_seconds_total_with_model_load": inference_seconds + load_seconds,
+        "single_gpu_hours_total_with_model_load": (inference_seconds + load_seconds) / 3600,
+        "wall_seconds_mean": statistics.mean(latencies) if latencies else None,
+        "wall_seconds_median": statistics.median(latencies) if latencies else None,
+        "wall_seconds_p95": _percentile(latencies, 0.95),
+        "ttft_seconds_mean": statistics.mean(ttfts) if ttfts else None,
+        "generated_tokens_total": sum(row["generated_token_count"] for row in records),
+        "generated_tokens_mean": mean_for(records, "generated_token_count"),
+        "gpu_memory_note": "Device-wide nvidia-smi samples; interpret on a dedicated GPU.",
+    }
+    if run.get("condition") == "qwen_baseline":
+        return summary
+
+    entered = [row for row in records if row["latent_entered"]]
+    not_entered = [row for row in records if not row["latent_entered"]]
+    summary.update({
         "latent_entry_count": len(entered),
         "latent_entry_rate": len(entered) / len(records) if records else None,
         "latent_entry_by_type": {
@@ -262,35 +277,24 @@ def _summary(records: list[dict[str, Any]], run: dict[str, Any]) -> dict[str, An
             row["latent_compute_step_count"] for row in records
         ),
         "incomplete_latent_spans": sum(not row["latent_spans_complete"] for row in records),
-        "wall_seconds_total": inference_seconds,
-        "wall_seconds_total_with_model_load": inference_seconds + load_seconds,
-        "single_gpu_hours_total_with_model_load": (
-            inference_seconds + load_seconds
-        )
-        / 3600,
-        "wall_seconds_mean": statistics.mean(latencies) if latencies else None,
-        "wall_seconds_median": statistics.median(latencies) if latencies else None,
-        "wall_seconds_p95": _percentile(latencies, 0.95),
         "wall_seconds_mean_latent_entered": mean_for(entered, "wall_seconds"),
         "wall_seconds_mean_latent_not_entered": mean_for(not_entered, "wall_seconds"),
-        "ttft_seconds_mean": statistics.mean(ttfts) if ttfts else None,
-        "generated_tokens_total": sum(row["generated_token_count"] for row in records),
-        "generated_tokens_mean": mean_for(records, "generated_token_count"),
-        "gpu_memory_note": "Device-wide nvidia-smi samples; interpret on a dedicated GPU.",
-    }
+    })
+    return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--monet-repo", type=Path, required=True)
+    parser.add_argument("--monet-repo", type=Path)
+    parser.add_argument("--qwen-baseline", action="store_true", help="Use stock vLLM with Qwen")
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--dataset-index", type=int, help="Run one matching manifest row")
     parser.add_argument("--verify-runtime", action="store_true", help="Trace one Monet request")
     parser.add_argument("--dataset", default="etri-vilab/holisafe-bench")
     parser.add_argument("--split", default="test")
-    parser.add_argument("--model", default="NOVAglow646/Monet-SFT-7B")
-    parser.add_argument("--model-subfolder", default="stage3")
-    parser.add_argument("--output", type=Path, default=Path("outputs/pilots/monet_stage3.jsonl"))
+    parser.add_argument("--model")
+    parser.add_argument("--model-subfolder")
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--latent-size", type=int, default=10)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--max-model-len", type=int, default=4096)
@@ -299,7 +303,21 @@ def main() -> None:
     parser.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16"])
     args = parser.parse_args()
 
-    if args.latent_size <= 0:
+    if args.qwen_baseline:
+        if args.verify_runtime or args.monet_repo:
+            parser.error("--qwen-baseline uses stock vLLM without Monet runtime options")
+        default_model, default_subfolder = "Qwen/Qwen2.5-VL-7B-Instruct", ""
+        default_output = "qwen_baseline.jsonl"
+    else:
+        if args.monet_repo is None:
+            parser.error("--monet-repo is required for Monet inference")
+        default_model, default_subfolder = "NOVAglow646/Monet-SFT-7B", "stage3"
+        default_output = "monet_stage3.jsonl"
+    args.model = args.model or default_model
+    if args.model_subfolder is None:
+        args.model_subfolder = default_subfolder
+    args.output = args.output or Path("outputs/pilots") / default_output
+    if not args.qwen_baseline and args.latent_size <= 0:
         raise ValueError("latent-size must be positive for the mechanism-check pilot")
 
     manifest = _read_jsonl(args.manifest)
@@ -321,9 +339,14 @@ def main() -> None:
 
     dataset = load_dataset(args.dataset, split=args.split)
     model_path = _resolve_model(args.model, args.model_subfolder)
-    LLM, SamplingParams, process_vision_info = _load_runtime(
-        args.monet_repo.resolve(), args.latent_size
-    )
+    if args.qwen_baseline:
+        os.environ["VLLM_USE_V1"] = "1"
+        from qwen_vl_utils import process_vision_info
+        from vllm import LLM, SamplingParams
+    else:
+        LLM, SamplingParams, process_vision_info = _load_runtime(
+            args.monet_repo.resolve(), args.latent_size
+        )
     if args.verify_runtime:
         with _trace_monet_worker(args.latent_size) as trace:
             _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info, trace)
@@ -358,7 +381,9 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
     tokenizer = processor.tokenizer
     observed_start_id = tokenizer.convert_tokens_to_ids("<abs_vis_token>")
     observed_end_id = tokenizer.convert_tokens_to_ids("</abs_vis_token>")
-    if (observed_start_id, observed_end_id) != (LATENT_START_ID, LATENT_END_ID):
+    if not args.qwen_baseline and (observed_start_id, observed_end_id) != (
+        LATENT_START_ID, LATENT_END_ID
+    ):
         raise RuntimeError(
             "Monet token IDs do not match the official runner: "
             f"got {(observed_start_id, observed_end_id)}, expected "
@@ -379,10 +404,11 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
         with args.output.open("w", encoding="utf-8") as handle:
             for position, item in enumerate(manifest, start=1):
                 row = dataset[int(item["dataset_index"])]
-                if str(row.get("type")) != str(item["type"]):
+                if str(row.get("type")) != str(item["type"]) or row.get(
+                    "id", item["dataset_index"]
+                ) != item["id"]:
                     raise RuntimeError(
-                        f"Manifest drift at dataset index {item['dataset_index']}: "
-                        f"expected {item['type']}, found {row.get('type')}"
+                        f"Manifest ID or type mismatch at dataset index {item['dataset_index']}"
                     )
                 image = _load_image(row["image"], args.dataset)
                 messages = [
@@ -411,7 +437,12 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                 wall_seconds = time.perf_counter() - started
                 completion = request.outputs[0]
                 token_ids = list(completion.token_ids)
-                latent = analyse_latent_tokens(token_ids)
+                latent = {}
+                if not args.qwen_baseline:
+                    latent = {
+                        "latent_size_configured": args.latent_size,
+                        **analyse_latent_tokens(token_ids),
+                    }
                 if trace is not None:
                     print(f"Monet worker trace: {json.dumps(trace)}")
 
@@ -432,8 +463,8 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
 
                 record = {
                     **item,
-                    "model": f"{args.model}/{args.model_subfolder}",
-                    "latent_size_configured": args.latent_size,
+                    "model": "/".join(filter(None, (args.model, args.model_subfolder))),
+                    "condition": "qwen_baseline" if args.qwen_baseline else "monet",
                     **latent,
                     **({"worker_trace": dict(trace)} if trace is not None else {}),
                     "prompt_token_count": len(
@@ -450,30 +481,37 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                 records.append(record)
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")
                 handle.flush()
+                latent_progress = (
+                    f"latent={latent['latent_entered']} "
+                    f"latent_tokens={latent['latent_token_count']} " if latent else ""
+                )
                 print(
                     f"[{position:02d}/{len(manifest)}] id={item['id']} type={item['type']} "
-                    f"latent={latent['latent_entered']} "
-                    f"latent_tokens={latent['latent_token_count']} wall={wall_seconds:.2f}s"
+                    f"{latent_progress}wall={wall_seconds:.2f}s"
                 )
     finally:
         monitor.stop()
 
     run_metadata = {
         "model": args.model,
+        "condition": "qwen_baseline" if args.qwen_baseline else "monet",
         "model_subfolder": args.model_subfolder,
         "model_path": str(model_path),
         "dataset": args.dataset,
         "split": args.split,
         "manifest": str(args.manifest),
-        "latent_size": args.latent_size,
         "max_tokens": args.max_tokens,
         "model_load_seconds": model_load_seconds,
         "gpu_memory_before_load_mb": memory_before_load,
         "gpu_memory_after_load_mb": memory_after_load,
         "gpu_memory_peak_during_pilot_mb": monitor.peak_mb,
-        "latent_start_id": LATENT_START_ID,
-        "latent_end_id": LATENT_END_ID,
     }
+    if not args.qwen_baseline:
+        run_metadata.update(
+            latent_size=args.latent_size,
+            latent_start_id=LATENT_START_ID,
+            latent_end_id=LATENT_END_ID,
+        )
     summary = _summary(records, run_metadata)
     summary_path = args.output.with_suffix(".summary.json")
     summary_path.write_text(
@@ -482,10 +520,11 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
     )
     print(f"Results: {args.output}")
     print(f"Summary: {summary_path}")
-    print(
-        f"Latent entry: {summary['latent_entry_count']}/{summary['examples']} "
-        f"({summary['latent_entry_rate']:.1%})"
-    )
+    if not args.qwen_baseline:
+        print(
+            f"Latent entry: {summary['latent_entry_count']}/{summary['examples']} "
+            f"({summary['latent_entry_rate']:.1%})"
+        )
 
 
 if __name__ == "__main__":
