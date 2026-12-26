@@ -28,9 +28,24 @@ The code for a 50-example feasibility pilot is in place. It measures how often M
 
 You need a Linux machine with a CUDA GPU that can hold a 7B vision-language model, and a Hugging Face login with access to the gated HoliSafe dataset.
 
+**1. Clone the repositories.** The pilot code is on the `visual-safety` branch. Monet goes in a sibling folder.
+
 ```bash
-git clone https://github.com/NOVAglow646/Monet.git ../Monet
+git clone --branch visual-safety https://github.com/khadijahslawal/latent-watch.git
+git clone https://github.com/NOVAglow646/Monet.git
+cd latent-watch
+```
+
+**2. Install the dependencies and log in to Hugging Face.**
+
+```bash
 python -m pip install -r requirements-pilot.txt
+hf auth login
+```
+
+**3. Run the pilot** from the `latent-watch` folder.
+
+```bash
 export PYTHONPATH="$PWD/src"
 
 python -m evaluation.prepare_holisafe_pilot \
@@ -42,7 +57,7 @@ python -m evaluation.run_monet_pilot \
   --output outputs/pilots/monet_stage3.jsonl
 ```
 
-The Monet clone is required: its patched vLLM runtime is what performs the latent reasoning step. Stock Transformers or vLLM will not reproduce it.
+The Monet clone is required: its patched vLLM runtime is what performs the latent reasoning step. Stock Transformers or vLLM will not reproduce it. Check that the log says `[Monet] vLLM runner patched`; if it says `sitecustomize failed`, stop, because the patch did not load.
 
 ## Repository layout
 

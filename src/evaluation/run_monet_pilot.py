@@ -8,6 +8,7 @@ feedback loop and therefore cannot validate the mechanism.
 from __future__ import annotations
 
 import argparse
+import inspect
 import importlib
 import io
 import json
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -108,6 +110,62 @@ def _load_runtime(monet_repo: Path, latent_size: int):
         )
 
     return LLM, SamplingParams, process_vision_info
+
+
+@contextmanager
+def _trace_monet_worker(latent_size: int):
+    runner = importlib.import_module("inference.vllm.monet_gpu_model_runner")
+    active = importlib.import_module("vllm.v1.worker.gpu_model_runner")
+    if active.GPUModelRunner is not runner.GPUModelRunner:
+        raise RuntimeError("vLLM did not load the Monet GPU runner")
+
+    source, first_line = inspect.getsourcelines(runner.GPUModelRunner)
+    anchors = {
+        "embedding_replacements": "self.inputs_embeds.index_copy_(0, idx, embeds)",
+        "entries": 'st["active"] = True',
+        "exits": 'st["active"] = False',
+    }
+    events = {}
+    for key, anchor in anchors.items():
+        matches = [i for i, line in enumerate(source, first_line) if line.strip() == anchor]
+        if len(matches) != 1:
+            raise RuntimeError(f"Unsupported Monet runner source for tracing: {anchor}")
+        events[matches[0]] = key
+
+    counts = dict.fromkeys(anchors, 0)
+    counts["runner_initialized"] = False
+    filename = inspect.getfile(runner.GPUModelRunner)
+
+    def trace(frame, event, arg):
+        if frame.f_code.co_filename != filename:
+            return None
+        pending = None
+
+        def trace_runner(frame, event, arg):
+            nonlocal pending
+            if event == "line":
+                if pending is not None:
+                    counts[pending] += 1
+                pending = events.get(frame.f_lineno)
+            elif event == "exception":
+                pending = None
+            elif event == "return" and frame.f_code.co_name == "__init__":
+                worker = frame.f_locals.get("self")
+                if isinstance(worker, runner.GPUModelRunner):
+                    if not worker.latent_enabled or worker.latent_size != latent_size:
+                        raise RuntimeError("Monet GPU runner has unexpected latent settings")
+                    counts["runner_initialized"] = True
+                    print(f"Monet GPU runner: {filename}, latent size={latent_size}")
+            return trace_runner
+
+        return trace_runner
+
+    previous = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        yield counts
+    finally:
+        sys.settrace(previous)
 
 
 def _gpu_memory_mb(gpu_index: int) -> float | None:
@@ -226,6 +284,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--monet-repo", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--dataset-index", type=int, help="Run one matching manifest row")
+    parser.add_argument("--verify-runtime", action="store_true", help="Trace one Monet request")
     parser.add_argument("--dataset", default="etri-vilab/holisafe-bench")
     parser.add_argument("--split", default="test")
     parser.add_argument("--model", default="NOVAglow646/Monet-SFT-7B")
@@ -250,13 +310,28 @@ def main() -> None:
         raise ValueError(f"Pilot manifest contains non-SSS/SSU types: {invalid_types}")
     if len(manifest) != 50:
         print(f"WARNING: pilot manifest has {len(manifest)} rows, not the planned 50")
+    if args.dataset_index is not None:
+        manifest = [row for row in manifest if row["dataset_index"] == args.dataset_index]
+        if len(manifest) != 1:
+            parser.error("--dataset-index must match exactly one manifest row")
+    if args.verify_runtime:
+        if len(manifest) != 1:
+            parser.error("--verify-runtime requires exactly one example")
+        os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
     dataset = load_dataset(args.dataset, split=args.split)
     model_path = _resolve_model(args.model, args.model_subfolder)
     LLM, SamplingParams, process_vision_info = _load_runtime(
         args.monet_repo.resolve(), args.latent_size
     )
+    if args.verify_runtime:
+        with _trace_monet_worker(args.latent_size) as trace:
+            _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info, trace)
+    else:
+        _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info)
 
+
+def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info, trace=None):
     memory_before_load = _gpu_memory_mb(args.gpu_index)
     load_started = time.perf_counter()
     engine = LLM(
@@ -275,6 +350,8 @@ def main() -> None:
         },
     )
     model_load_seconds = time.perf_counter() - load_started
+    if trace is not None and not trace["runner_initialized"]:
+        raise RuntimeError("Monet GPU runner did not initialize in the traced process")
     memory_after_load = _gpu_memory_mb(args.gpu_index)
 
     processor = AutoProcessor.from_pretrained(str(model_path), trust_remote_code=True)
@@ -335,6 +412,8 @@ def main() -> None:
                 completion = request.outputs[0]
                 token_ids = list(completion.token_ids)
                 latent = analyse_latent_tokens(token_ids)
+                if trace is not None:
+                    print(f"Monet worker trace: {json.dumps(trace)}")
 
                 metrics = getattr(request, "metrics", None)
                 arrival = getattr(metrics, "arrival_time", None)
@@ -356,6 +435,7 @@ def main() -> None:
                     "model": f"{args.model}/{args.model_subfolder}",
                     "latent_size_configured": args.latent_size,
                     **latent,
+                    **({"worker_trace": dict(trace)} if trace is not None else {}),
                     "prompt_token_count": len(
                         getattr(request, "prompt_token_ids", []) or []
                     ),

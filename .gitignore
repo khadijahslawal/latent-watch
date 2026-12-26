@@ -37,6 +37,7 @@ Thumbs.db
 checkpoints/
 outputs/runs/
 outputs/pilots/
+outputs/pilot/
 wandb/
 
 # Local working documents
