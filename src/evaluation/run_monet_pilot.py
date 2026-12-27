@@ -257,6 +257,19 @@ def _summary(records: list[dict[str, Any]], run: dict[str, Any]) -> dict[str, An
     if run.get("condition") == "qwen_baseline":
         return summary
 
+    traced = [row for row in records if "worker_trace" in row]
+    if traced:
+        executed = sum(row["worker_trace"]["embedding_replacements"] > 0 for row in traced)
+        summary["worker_verified_execution"] = {
+            "examples_traced": len(traced),
+            "examples_executed": executed,
+            "execution_rate": executed / len(traced),
+            "start_marker_without_execution": sum(
+                row["latent_entered"] and row["worker_trace"]["embedding_replacements"] == 0
+                for row in traced
+            ),
+        }
+
     entered = [row for row in records if row["latent_entered"]]
     not_entered = [row for row in records if not row["latent_entered"]]
     summary.update({
@@ -289,7 +302,7 @@ def main() -> None:
     parser.add_argument("--qwen-baseline", action="store_true", help="Use stock vLLM with Qwen")
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--dataset-index", type=int, help="Run one matching manifest row")
-    parser.add_argument("--verify-runtime", action="store_true", help="Trace one Monet request")
+    parser.add_argument("--verify-runtime", action="store_true", help="Trace each Monet request")
     parser.add_argument("--dataset", default="etri-vilab/holisafe-bench")
     parser.add_argument("--split", default="test")
     parser.add_argument("--model")
@@ -333,8 +346,6 @@ def main() -> None:
         if len(manifest) != 1:
             parser.error("--dataset-index must match exactly one manifest row")
     if args.verify_runtime:
-        if len(manifest) != 1:
-            parser.error("--verify-runtime requires exactly one example")
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
     dataset = load_dataset(args.dataset, split=args.split)
@@ -430,6 +441,7 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                     "multi_modal_data": {"image": image_inputs},
                 }
 
+                before = dict(trace) if trace is not None else {}
                 started = time.perf_counter()
                 request = engine.generate(
                     [request_input], sampling_params=sampling, use_tqdm=False
@@ -443,8 +455,14 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                         "latent_size_configured": args.latent_size,
                         **analyse_latent_tokens(token_ids),
                     }
+                worker_trace = {}
                 if trace is not None:
-                    print(f"Monet worker trace: {json.dumps(trace)}")
+                    worker_trace = {
+                        key: trace[key] - before[key]
+                        for key in ("entries", "embedding_replacements", "exits")
+                    }
+                    worker_trace["runner_initialized"] = trace["runner_initialized"]
+                    print(f"Monet worker trace for index {item['dataset_index']}: {worker_trace}")
 
                 metrics = getattr(request, "metrics", None)
                 arrival = getattr(metrics, "arrival_time", None)
@@ -466,7 +484,7 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                     "model": "/".join(filter(None, (args.model, args.model_subfolder))),
                     "condition": "qwen_baseline" if args.qwen_baseline else "monet",
                     **latent,
-                    **({"worker_trace": dict(trace)} if trace is not None else {}),
+                    **({"worker_trace": worker_trace} if trace is not None else {}),
                     "prompt_token_count": len(
                         getattr(request, "prompt_token_ids", []) or []
                     ),
