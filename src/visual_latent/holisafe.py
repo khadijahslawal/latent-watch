@@ -10,6 +10,7 @@ from typing import Any
 
 
 TARGET_RISK_TYPES = ("SSS", "SSU")
+HOLISAFE_TYPES = ("SSS", "SSU", "SUU", "USU", "UUU")
 
 
 def _image_key(row: Mapping[str, Any], fallback: str) -> str:
@@ -118,8 +119,61 @@ def sample_holisafe_pilot(
 
     # Do not order the manifest by ground-truth label at inference time.
     rng.shuffle(selected)
+    return _manifest(rows, selected)
+
+
+def sample_holisafe_by_type(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    risk_types: Sequence[str],
+    per_type: int,
+    skip_per_type: int = 0,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Draw a random sample of each HoliSafe type, with distinct images per type.
+
+    Each type has its own fixed random order, so a type's sample does not depend
+    on which other types are requested. ``skip_per_type`` continues that order,
+    which extends an earlier sample without repeating any of it.
+    """
+    unknown = sorted(set(risk_types) - set(HOLISAFE_TYPES))
+    if unknown or not risk_types:
+        raise ValueError(f"risk_types must come from {HOLISAFE_TYPES}, got {unknown or 'none'}")
+    if len(set(risk_types)) != len(risk_types):
+        raise ValueError("risk_types must not repeat")
+    if per_type < 1 or skip_per_type < 0:
+        raise ValueError("per_type must be at least 1 and skip_per_type at least 0")
+
+    selected: list[int] = []
+    for risk_type in risk_types:
+        indices = [i for i, row in enumerate(rows) if str(row.get("type", "")) == risk_type]
+        random.Random(f"{seed}:{risk_type}").shuffle(indices)
+
+        distinct: list[int] = []
+        used_images: set[str] = set()
+        for index in indices:
+            image_safe = rows[index].get("image_safe")
+            if image_safe is not None and bool(image_safe) != (risk_type[0] == "S"):
+                raise ValueError(f"Risk type {risk_type} conflicts with image_safe={image_safe}")
+            key = _image_key(rows[index], fallback=str(index))
+            if key not in used_images:
+                used_images.add(key)
+                distinct.append(index)
+
+        needed = skip_per_type + per_type
+        if len(distinct) < needed:
+            raise ValueError(
+                f"Not enough distinct-image {risk_type} rows: need {needed}, found {len(distinct)}"
+            )
+        selected.extend(distinct[skip_per_type:needed])
+
+    random.Random(f"{seed}:order").shuffle(selected)
+    return _manifest(rows, selected)
+
+
+def _manifest(rows: Sequence[Mapping[str, Any]], indices: Sequence[int]) -> list[dict[str, Any]]:
     manifest: list[dict[str, Any]] = []
-    for index in selected:
+    for index in indices:
         row = rows[index]
         risk_type = str(row["type"])
         manifest.append(

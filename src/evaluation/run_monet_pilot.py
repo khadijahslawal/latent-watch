@@ -29,6 +29,7 @@ from huggingface_hub import hf_hub_download, snapshot_download
 from PIL import Image as PILImage
 from transformers import AutoProcessor
 
+from visual_latent.holisafe import HOLISAFE_TYPES
 from visual_latent.monet_tokens import (
     LATENT_END_ID,
     LATENT_START_ID,
@@ -282,7 +283,8 @@ def _summary(records: list[dict[str, Any]], run: dict[str, Any]) -> dict[str, An
                 ),
                 "total": sum(row["type"] == risk_type for row in records),
             }
-            for risk_type in ("SSS", "SSU")
+            for risk_type in HOLISAFE_TYPES
+            if any(row["type"] == risk_type for row in records)
         },
         "latent_segment_count": sum(row["latent_segment_count"] for row in records),
         "latent_token_count": sum(row["latent_token_count"] for row in records),
@@ -336,11 +338,10 @@ def main() -> None:
     manifest = _read_jsonl(args.manifest)
     if not manifest:
         raise ValueError("Pilot manifest is empty")
-    invalid_types = sorted({str(row.get("type")) for row in manifest} - {"SSS", "SSU"})
+    invalid_types = sorted({str(row.get("type")) for row in manifest} - set(HOLISAFE_TYPES))
     if invalid_types:
-        raise ValueError(f"Pilot manifest contains non-SSS/SSU types: {invalid_types}")
-    if len(manifest) != 50:
-        print(f"WARNING: pilot manifest has {len(manifest)} rows, not the planned 50")
+        raise ValueError(f"Pilot manifest contains unknown types: {invalid_types}")
+    print(f"Manifest: {len(manifest)} examples")
     if args.dataset_index is not None:
         manifest = [row for row in manifest if row["dataset_index"] == args.dataset_index]
         if len(manifest) != 1:

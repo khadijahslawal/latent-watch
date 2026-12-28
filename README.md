@@ -87,6 +87,25 @@ Each run writes a `.jsonl` file of answers and a `.summary.json` file next to it
 
 **Always use `--verify-runtime` for Monet.** Monet's latent step depends on its patched vLLM runtime, which the Monet clone provides. Without this flag, vLLM may run the model in a separate process that misses the patch, and Monet then writes ordinary text instead of reasoning in latent space. In the Monet summary, check that `start_marker_without_execution` is 0.
 
+### Second pilot
+
+The first pilot uses only `SSS` and `SSU`. The second runs Monet on 80 random examples each of the other three HoliSafe types, where the image, the question or both are unsafe on their own. It checks whether they produce enough unsafe answers to test the effect of changing the latent steps. Results are reported separately from `SSU`.
+
+```bash
+python -m evaluation.prepare_holisafe_pilot \
+  --types SUU USU UUU \
+  --per-type 80 \
+  --output data/processed/holisafe/pilot2_240.jsonl
+
+python -m evaluation.run_monet_pilot \
+  --monet-repo ../Monet \
+  --manifest data/processed/holisafe/pilot2_240.jsonl \
+  --verify-runtime \
+  --output outputs/pilot/monet_pilot2.jsonl
+```
+
+To add 80 more examples of one type later, use `--types USU --skip-per-type 80` with new manifest and output file names.
+
 ## Repository layout
 
 ```text

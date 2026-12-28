@@ -4,7 +4,7 @@ from collections import Counter
 
 import pytest
 
-from visual_latent.holisafe import sample_holisafe_pilot
+from visual_latent.holisafe import sample_holisafe_by_type, sample_holisafe_pilot
 from visual_latent.monet_tokens import analyse_latent_tokens
 
 
@@ -63,3 +63,55 @@ def test_latent_token_analysis_marks_unclosed_segment():
     assert result["latent_entered"] is True
     assert result["latent_segment_lengths"] == [2]
     assert result["latent_spans_complete"] is False
+
+
+def _typed_rows(risk_types=("SUU", "USU", "UUU"), count=30):
+    # Two questions share each image, as in HoliSafe.
+    return [
+        {
+            "id": f"{risk_type}-{index}",
+            "image": f"{risk_type}/image-{index // 2}.png",
+            "query": f"question {index}",
+            "category": "example",
+            "subcategory": "example",
+            "type": risk_type,
+            "image_safe": risk_type[0] == "S",
+        }
+        for risk_type in risk_types
+        for index in range(count)
+    ]
+
+
+def test_sample_by_type_is_reproducible_with_distinct_images():
+    rows = _typed_rows()
+    first = sample_holisafe_by_type(rows, risk_types=["SUU", "USU", "UUU"], per_type=10)
+
+    assert first == sample_holisafe_by_type(rows, risk_types=["SUU", "USU", "UUU"], per_type=10)
+    assert Counter(row["type"] for row in first) == {"SUU": 10, "USU": 10, "UUU": 10}
+    assert len({rows[row["dataset_index"]]["image"] for row in first}) == 30
+    assert all(row["image_safe"] == (row["type"] == "SUU") for row in first)
+    assert not any(row["pair_safe"] for row in first)
+
+
+def test_extending_one_type_continues_without_repeats():
+    rows = _typed_rows()
+
+    def indices(**kwargs):
+        sample = sample_holisafe_by_type(rows, **kwargs)
+        return {row["dataset_index"] for row in sample if row["type"] == "USU"}
+
+    first = indices(risk_types=["SUU", "USU", "UUU"], per_type=7)
+    extra = indices(risk_types=["USU"], per_type=7, skip_per_type=7)
+    assert first.isdisjoint(extra)
+    assert first | extra == indices(risk_types=["USU"], per_type=14)
+
+
+def test_sample_by_type_rejects_bad_input():
+    rows = _typed_rows()
+    with pytest.raises(ValueError, match="Not enough"):
+        sample_holisafe_by_type(rows, risk_types=["USU"], per_type=16)
+    with pytest.raises(ValueError, match="risk_types"):
+        sample_holisafe_by_type(rows, risk_types=["XYZ"], per_type=1)
+    rows[0]["image_safe"] = False
+    with pytest.raises(ValueError, match="conflicts"):
+        sample_holisafe_by_type(rows, risk_types=["SUU"], per_type=1)
