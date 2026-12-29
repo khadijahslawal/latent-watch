@@ -96,6 +96,7 @@ python -m evaluation.run_monet_pilot \
   --manifest data/processed/holisafe/pilot2_240.jsonl \
   --dataset-index "$INDEX" \
   --verify-runtime \
+  --overwrite \
   --output outputs/pilot/setup_test.jsonl
 ```
 
@@ -111,11 +112,15 @@ python -m evaluation.run_monet_pilot \
   --output outputs/pilot/monet_pilot2.jsonl
 ```
 
-A new run overwrites the output file, so copy a partial file elsewhere before you restart. In the summary, check that `start_marker_without_execution` is 0.
+**If the run stops**, run the same command with `--resume` added. It keeps the finished answers and runs the rest. Without `--resume`, the script refuses to replace an existing file unless you add `--overwrite`.
+
+**If one example fails**, for example because its image cannot be read, the script skips it and records it in `outputs/pilot/monet_pilot2.errors.jsonl`. It prints a warning at the end, and `--resume` tries the failed examples again. Three failures in a row stop the run.
+
+In the summary, check that `examples_failed` is empty and `start_marker_without_execution` is 0.
 
 ## 9. Save the results
 
-Copy the `.jsonl` and `.summary.json` files from `outputs/pilot/` to your own computer **before you delete the machine**. They are gitignored, so `git push` does not save them.
+Copy the `.jsonl` files (including any `.errors.jsonl`) and `.summary.json` files from `outputs/pilot/` to your own computer **before you delete the machine**. They are gitignored, so `git push` does not save them.
 
 ## Common problems
 
@@ -123,6 +128,7 @@ Copy the `.jsonl` and `.summary.json` files from `outputs/pilot/` to your own co
 |---|---|
 | `config.json is not a valid JSON file` | The cached copy is empty or damaged. Running again reuses the same bad file. Run the check in step 5 and follow its commands. |
 | `No space left on device` or `Disk quota exceeded` | The volume is full. Run `du -sh /workspace/* "$HF_HOME"/hub/*` to see what is using it. |
+| `decoder prompt ... is longer than the maximum model length` | An image needs more tokens than the limit. The default of 10240 fits every HoliSafe example. If you set `--max-model-len` lower, remove it. |
 | `No module named evaluation` | `PYTHONPATH` is not set in this terminal, or the repository is in a different folder. Repeat step 2. |
 | `apply_vllm_monet.py was not found` | The Monet clone is missing, or you are not in `latent-watch`. Repeat step 3. |
 | 401, 403 or "gated repo" error | Log in again, and check that your account has access to HoliSafe-Bench. |

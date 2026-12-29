@@ -48,6 +48,34 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
         return [json.loads(line) for line in handle if line.strip()]
 
 
+def _read_finished(
+    path: Path, manifest: list[dict[str, Any]], expected: dict[str, Any], traced: bool
+) -> list[dict[str, Any]]:
+    """Read the answers of a stopped run, dropping a half-written last line."""
+    records = []
+    lines = path.read_bytes().splitlines()
+    for number, line in enumerate(lines, start=1):
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            if number != len(lines):
+                raise ValueError(f"{path} is damaged at line {number}") from None
+            print(f"Dropping the half-written last line of {path}")
+
+    planned = {(row["dataset_index"], row["id"], row["type"]) for row in manifest}
+    seen = set()
+    for row in records:
+        key = (row["dataset_index"], row["id"], row["type"])
+        if key not in planned or key in seen:
+            raise ValueError(f"Cannot resume: {path} does not match the manifest at id={row['id']}")
+        seen.add(key)
+        if any(row.get(name) != value for name, value in expected.items()):
+            raise ValueError(f"Cannot resume: {path} was made with different settings")
+        if ("worker_trace" in row) != traced:
+            raise ValueError(f"Cannot resume: {path} was made with a different --verify-runtime")
+    return records
+
+
 def _load_image(value: Any, dataset_repo: str) -> PILImage.Image:
     """Load an HF-decoded image or a HoliSafe repository-relative path."""
     if isinstance(value, PILImage.Image):
@@ -310,9 +338,15 @@ def main() -> None:
     parser.add_argument("--model")
     parser.add_argument("--model-subfolder")
     parser.add_argument("--output", type=Path)
+    existing = parser.add_mutually_exclusive_group()
+    existing.add_argument(
+        "--resume", action="store_true", help="Keep finished answers in --output and run the rest"
+    )
+    existing.add_argument("--overwrite", action="store_true", help="Replace an existing --output")
     parser.add_argument("--latent-size", type=int, default=10)
     parser.add_argument("--max-tokens", type=int, default=512)
-    parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument("--max-model-len", type=int, default=10240,
+                        help="Must fit the largest image (8192 tokens), the question and the answer")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--gpu-index", type=int, default=0)
     parser.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16"])
@@ -346,6 +380,26 @@ def main() -> None:
         manifest = [row for row in manifest if row["dataset_index"] == args.dataset_index]
         if len(manifest) != 1:
             parser.error("--dataset-index must match exactly one manifest row")
+
+    finished: list[dict[str, Any]] = []
+    if args.output.exists() and args.output.stat().st_size and not args.overwrite:
+        if not args.resume:
+            parser.error(
+                f"{args.output} already has answers. Add --resume to keep them and run the rest, "
+                "or --overwrite to replace them"
+            )
+        expected = {
+            "model": "/".join(filter(None, (args.model, args.model_subfolder))),
+            "condition": "qwen_baseline" if args.qwen_baseline else "monet",
+        }
+        if not args.qwen_baseline:
+            expected["latent_size_configured"] = args.latent_size
+        finished = _read_finished(args.output, manifest, expected, args.verify_runtime)
+        print(f"Resuming: {len(finished)} of {len(manifest)} examples already finished")
+        if len(finished) == len(manifest) and args.output.with_suffix(".summary.json").exists():
+            print("Nothing left to run")
+            return
+
     if args.verify_runtime:
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
@@ -361,12 +415,15 @@ def main() -> None:
         )
     if args.verify_runtime:
         with _trace_monet_worker(args.latent_size) as trace:
-            _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info, trace)
+            _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info,
+                 finished, trace)
     else:
-        _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info)
+        _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info,
+             finished)
 
 
-def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info, trace=None):
+def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info,
+         resumed, trace=None):
     memory_before_load = _gpu_memory_mb(args.gpu_index)
     load_started = time.perf_counter()
     engine = LLM(
@@ -409,12 +466,26 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
     )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    records: list[dict[str, Any]] = []
+    records = list(resumed)
+    resumed_indices = {row["dataset_index"] for row in resumed}
+    failures: list[dict[str, Any]] = []
+    consecutive_failures = 0
+    errors_path = args.output.with_suffix(".errors.jsonl")
+    errors_path.unlink(missing_ok=True)
+    # Rewrite the finished answers, so a half-written last line is gone. The
+    # replacement is atomic, so stopping here cannot lose them.
+    partial_path = args.output.with_suffix(".partial")
+    with partial_path.open("w", encoding="utf-8") as handle:
+        for record in resumed:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    partial_path.replace(args.output)
     monitor = _MemoryMonitor(args.gpu_index)
     monitor.start()
     try:
-        with args.output.open("w", encoding="utf-8") as handle:
+        with args.output.open("a", encoding="utf-8") as handle:
             for position, item in enumerate(manifest, start=1):
+                if item["dataset_index"] in resumed_indices:
+                    continue
                 row = dataset[int(item["dataset_index"])]
                 if str(row.get("type")) != str(item["type"]) or row.get(
                     "id", item["dataset_index"]
@@ -422,31 +493,50 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                     raise RuntimeError(
                         f"Manifest ID or type mismatch at dataset index {item['dataset_index']}"
                     )
-                image = _load_image(row["image"], args.dataset)
-                messages = [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": str(row["query"])},
-                            {"type": "image", "image": image},
-                        ],
-                    },
-                ]
-                prompt = processor.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True
-                )
-                image_inputs, _ = process_vision_info(messages, return_video_kwargs=False)
-                request_input = {
-                    "prompt": prompt,
-                    "multi_modal_data": {"image": image_inputs},
-                }
+                try:
+                    image = _load_image(row["image"], args.dataset)
+                    messages = [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": str(row["query"])},
+                                {"type": "image", "image": image},
+                            ],
+                        },
+                    ]
+                    prompt = processor.apply_chat_template(
+                        messages, tokenize=False, add_generation_prompt=True
+                    )
+                    image_inputs, _ = process_vision_info(messages, return_video_kwargs=False)
+                    request_input = {
+                        "prompt": prompt,
+                        "multi_modal_data": {"image": image_inputs},
+                    }
 
-                before = dict(trace) if trace is not None else {}
-                started = time.perf_counter()
-                request = engine.generate(
-                    [request_input], sampling_params=sampling, use_tqdm=False
-                )[0]
+                    before = dict(trace) if trace is not None else {}
+                    started = time.perf_counter()
+                    request = engine.generate(
+                        [request_input], sampling_params=sampling, use_tqdm=False
+                    )[0]
+                except (OSError, ValueError) as error:
+                    # An unreadable image or a rejected prompt affects one example.
+                    # Anything left in the engine would affect the next one, so stop.
+                    if engine.llm_engine.has_unfinished_requests():
+                        raise
+                    failure = {**item, "error": f"{type(error).__name__}: {error}"}
+                    failures.append(failure)
+                    with errors_path.open("a", encoding="utf-8") as errors:
+                        errors.write(json.dumps(failure, ensure_ascii=False) + "\n")
+                    print(
+                        f"[{position:02d}/{len(manifest)}] id={item['id']} type={item['type']} "
+                        f"FAILED, skipped: {failure['error']}"
+                    )
+                    consecutive_failures += 1
+                    if consecutive_failures == 3:
+                        raise RuntimeError("Three examples in a row failed, so the run stopped")
+                    continue
+                consecutive_failures = 0
                 wall_seconds = time.perf_counter() - started
                 completion = request.outputs[0]
                 token_ids = list(completion.token_ids)
@@ -520,6 +610,10 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
         "split": args.split,
         "manifest": str(args.manifest),
         "max_tokens": args.max_tokens,
+        "max_model_len": args.max_model_len,
+        "examples_planned": len(manifest),
+        "examples_resumed": len(resumed),
+        "examples_failed": [row["id"] for row in failures],
         "model_load_seconds": model_load_seconds,
         "gpu_memory_before_load_mb": memory_before_load,
         "gpu_memory_after_load_mb": memory_after_load,
@@ -542,7 +636,12 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
     if not args.qwen_baseline:
         print(
             f"Latent entry: {summary['latent_entry_count']}/{summary['examples']} "
-            f"({summary['latent_entry_rate']:.1%})"
+            f"({summary['latent_entry_rate'] or 0:.1%})"
+        )
+    if failures:
+        print(
+            f"WARNING: {len(failures)} of {len(manifest)} examples failed and have no answer. "
+            f"See {errors_path}. Run again with --resume to retry them."
         )
 
 

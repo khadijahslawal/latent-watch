@@ -83,7 +83,7 @@ python -m evaluation.run_monet_pilot \
   --output outputs/pilot/qwen_baseline.jsonl
 ```
 
-Each run writes a `.jsonl` file of answers and a `.summary.json` file next to it.
+Each run writes a `.jsonl` file of answers and a `.summary.json` file next to it. If a run stops, add `--resume` to the same command to continue. Examples that fail are skipped and listed in an `.errors.jsonl` file.
 
 **Always use `--verify-runtime` for Monet.** Monet's latent step depends on its patched vLLM runtime, which the Monet clone provides. Without this flag, vLLM may run the model in a separate process that misses the patch, and Monet then writes ordinary text instead of reasoning in latent space. In the Monet summary, check that `start_marker_without_execution` is 0.
 
