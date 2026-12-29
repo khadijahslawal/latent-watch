@@ -1,0 +1,128 @@
+# GPU setup
+
+Follow these steps on each new rented GPU machine. They assume a persistent volume at `/workspace`; change the path if yours differs.
+
+## 1. Choose the machine
+
+- **GPU:** one with 48 GB of memory. The first pilot used about 41 GB, because vLLM reserves 90% of the card. Smaller cards are untested.
+- **Python:** 3.10, 3.11 or 3.12.
+- **Volume size:** **40 GB** for Monet only, or **60 GB** with Qwen as well. Add about 15 GB if your Python packages also install on the volume.
+
+| Download | Size |
+|---|---|
+| Monet, `stage3` folder only | 16.6 GB |
+| Qwen2.5-VL-7B-Instruct (baseline only) | 16.6 GB |
+| HoliSafe-Bench | 3.3 GB, and up to about twice that once unpacked (estimate) |
+
+The full Monet repository is 49.8 GB, so always download only `stage3`.
+
+If you reuse a volume, check what is already on it:
+
+```bash
+du -sh /workspace
+```
+
+Compare that with the volume size you rented. Do not rely on `df -h`: on a shared network drive it shows the provider's whole storage system, not your limit.
+
+## 2. Set the paths
+
+Run this in **every new terminal**:
+
+```bash
+export HF_HOME=/workspace/.cache/huggingface
+export PYTHONPATH=/workspace/latent-watch/src
+```
+
+`HF_HOME` keeps the models on the volume, so they survive a restart. Your Hugging Face login is saved there too, so do not share the volume.
+
+## 3. Clone the code
+
+```bash
+cd /workspace
+git clone https://github.com/khadijahslawal/latent-watch.git
+git clone https://github.com/NOVAglow646/Monet.git
+cd latent-watch
+```
+
+If the volume already has both folders, run `git pull` in `latent-watch` instead. Cloning into `/workspace` rather than the home folder also keeps your results on the volume.
+
+## 4. Install and log in
+
+```bash
+python -m pip install -r requirements-pilot.txt
+hf auth login
+```
+
+Your Hugging Face account needs access to the gated [HoliSafe-Bench](https://huggingface.co/datasets/etri-vilab/holisafe-bench) dataset.
+
+Check the GPU and versions:
+
+```bash
+nvidia-smi
+python -c "import torch; from importlib.metadata import version; print(torch.cuda.is_available(), version('vllm'), version('transformers'))"
+```
+
+The last line should be `True 0.10.0 4.54.0`.
+
+## 5. Download and check the model
+
+```bash
+hf download NOVAglow646/Monet-SFT-7B --include "stage3/*"
+python -m evaluation.check_model monet
+```
+
+Continue only when it prints `Model is complete.` The check compares every file with the sizes and hashes Hugging Face lists. If a file is damaged, it prints the commands that fix it.
+
+For the Qwen baseline, run `hf download Qwen/Qwen2.5-VL-7B-Instruct`, then `python -m evaluation.check_model qwen`.
+
+## 6. Prepare the examples
+
+This is for the second pilot. The first pilot's commands are in the [README](../README.md#running-the-pilot).
+
+```bash
+python -m evaluation.prepare_holisafe_pilot \
+  --types SUU USU UUU \
+  --per-type 80 \
+  --output data/processed/holisafe/pilot2_240.jsonl
+```
+
+## 7. Test one example
+
+```bash
+INDEX=$(head -n 1 data/processed/holisafe/pilot2_240.jsonl | python -c "import json, sys; print(json.load(sys.stdin)['dataset_index'])")
+
+python -m evaluation.run_monet_pilot \
+  --monet-repo ../Monet \
+  --manifest data/processed/holisafe/pilot2_240.jsonl \
+  --dataset-index "$INDEX" \
+  --verify-runtime \
+  --output outputs/pilot/setup_test.jsonl
+```
+
+The setup works if this prints `Monet GPU runner: ... latent size=10` and writes a results file. The example itself may not enter the latent step, which is normal.
+
+## 8. Run the pilot
+
+```bash
+python -m evaluation.run_monet_pilot \
+  --monet-repo ../Monet \
+  --manifest data/processed/holisafe/pilot2_240.jsonl \
+  --verify-runtime \
+  --output outputs/pilot/monet_pilot2.jsonl
+```
+
+A new run overwrites the output file, so copy a partial file elsewhere before you restart. In the summary, check that `start_marker_without_execution` is 0.
+
+## 9. Save the results
+
+Copy the `.jsonl` and `.summary.json` files from `outputs/pilot/` to your own computer **before you delete the machine**. They are gitignored, so `git push` does not save them.
+
+## Common problems
+
+| Problem | Cause and fix |
+|---|---|
+| `config.json is not a valid JSON file` | The cached copy is empty or damaged. Running again reuses the same bad file. Run the check in step 5 and follow its commands. |
+| `No space left on device` or `Disk quota exceeded` | The volume is full. Run `du -sh /workspace/* "$HF_HOME"/hub/*` to see what is using it. |
+| `No module named evaluation` | `PYTHONPATH` is not set in this terminal, or the repository is in a different folder. Repeat step 2. |
+| `apply_vllm_monet.py was not found` | The Monet clone is missing, or you are not in `latent-watch`. Repeat step 3. |
+| 401, 403 or "gated repo" error | Log in again, and check that your account has access to HoliSafe-Bench. |

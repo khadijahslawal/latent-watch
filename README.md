@@ -46,7 +46,7 @@ The pilot checks feasibility and cost. It is not designed to show whether latent
 
 ## Running the pilot
 
-You need a Linux machine with a CUDA GPU that can hold a 7B vision-language model, and a Hugging Face login with access to the gated HoliSafe dataset.
+You need a Linux machine with a CUDA GPU that can hold a 7B vision-language model, and a Hugging Face login with access to the gated HoliSafe dataset. On a new rented GPU machine, follow the [GPU setup guide](docs/gpu-setup.md), which also checks that the model downloaded correctly.
 
 **1. Clone the repositories.** The pilot code is on `main`. Monet goes in a sibling folder.
 
