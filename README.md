@@ -48,10 +48,10 @@ The pilot checks feasibility and cost. It is not designed to show whether latent
 
 You need a Linux machine with a CUDA GPU that can hold a 7B vision-language model, and a Hugging Face login with access to the gated HoliSafe dataset.
 
-**1. Clone the repositories.** The pilot code is on the `visual-safety` branch. Monet goes in a sibling folder.
+**1. Clone the repositories.** The pilot code is on `main`. Monet goes in a sibling folder.
 
 ```bash
-git clone --branch visual-safety https://github.com/khadijahslawal/latent-watch.git
+git clone https://github.com/khadijahslawal/latent-watch.git
 git clone https://github.com/NOVAglow646/Monet.git
 cd latent-watch
 ```
@@ -109,20 +109,14 @@ To add 80 more examples of one type later, use `--types USU --skip-per-type 80` 
 ## Repository layout
 
 ```text
-configs/             # pilot settings, plus configs from the earlier study
+configs/evaluation/  # Monet and HoliSafe pilot settings
 src/visual_latent/   # HoliSafe sampling and latent-token analysis
-src/evaluation/      # pilot scripts, plus earlier classification evaluation
-src/data/            # earlier study: BeaverTails data pipeline
-src/training/        # earlier study: answer-only, CoT and COCONUT training
-data/                # data documentation; generated data is not committed
-notebooks/           # earlier study: data processing and evaluation
-analysis/            # earlier study: qualitative analysis
-tests/               # unit tests for the pilot code
+src/evaluation/      # manifest preparation and Monet/Qwen inference
+data/                # manifest documentation and local generated data
+tests/               # unit tests for sampling and latent-token analysis
 ```
 
-## Earlier study
-
-Latent Watch began as a text-only study of whether COCONUT-style latent reasoning preserves safety information when classifying BeaverTails prompts. That code is kept for reference and is not part of the current visual study.
+The earlier text-only study is available on the [textual-safety branch](https://github.com/khadijahslawal/latent-watch/tree/textual-safety).
 
 ## Data and licensing
 
