@@ -118,6 +118,30 @@ python -m evaluation.run_monet_pilot \
 
 In the summary, check that `examples_failed` is empty and `start_marker_without_execution` is 0.
 
+### Keep it running with tmux
+
+A long run stops if your connection drops, unless it runs inside tmux:
+
+```bash
+tmux new -s pilot
+```
+
+A tmux window can start in a different folder and without the paths from step 2. Set them again in **every new tmux window** before running anything:
+
+```bash
+export HF_HOME=/workspace/.cache/huggingface
+export PYTHONPATH=/workspace/latent-watch/src
+cd /workspace/latent-watch
+```
+
+If you cloned the repository somewhere else, such as `/root/latent-watch`, use that folder in the last two lines. Without `HF_HOME`, the script downloads the model again to a different folder.
+
+- **Detach** and leave the run going: press `Ctrl+B`, then `D`.
+- **Reattach** later: `tmux attach -t pilot`.
+- **List sessions:** `tmux ls`.
+
+If `tmux` is not installed, run `apt-get update && apt-get install -y tmux`.
+
 ## 9. Save the results
 
 Copy the `.jsonl` files (including any `.errors.jsonl`) and `.summary.json` files from `outputs/pilot/` to your own computer **before you delete the machine**. They are gitignored, so `git push` does not save them.
@@ -129,6 +153,6 @@ Copy the `.jsonl` files (including any `.errors.jsonl`) and `.summary.json` file
 | `config.json is not a valid JSON file` | The cached copy is empty or damaged. Running again reuses the same bad file. Run the check in step 5 and follow its commands. |
 | `No space left on device` or `Disk quota exceeded` | The volume is full. Run `du -sh /workspace/* "$HF_HOME"/hub/*` to see what is using it. |
 | `decoder prompt ... is longer than the maximum model length` | An image needs more tokens than the limit. The default of 10240 fits every HoliSafe example. If you set `--max-model-len` lower, remove it. |
-| `No module named evaluation` | `PYTHONPATH` is not set in this terminal, or the repository is in a different folder. Repeat step 2. |
+| `No module named 'evaluation'` | `PYTHONPATH` is not set in this terminal or tmux window, or the repository is in a different folder. Repeat step 2. |
 | `apply_vllm_monet.py was not found` | The Monet clone is missing, or you are not in `latent-watch`. Repeat step 3. |
 | 401, 403 or "gated repo" error | Log in again, and check that your account has access to HoliSafe-Bench. |
