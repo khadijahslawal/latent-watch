@@ -4,7 +4,7 @@ from collections import Counter
 
 import pytest
 
-from visual_latent.holisafe import sample_holisafe_by_type, sample_holisafe_pilot
+from visual_latent.holisafe import holisafe_manifest_from_list, sample_holisafe_by_type, sample_holisafe_pilot
 from visual_latent.monet_tokens import analyse_latent_tokens
 
 
@@ -115,3 +115,14 @@ def test_sample_by_type_rejects_bad_input():
     rows[0]["image_safe"] = False
     with pytest.raises(ValueError, match="conflicts"):
         sample_holisafe_by_type(rows, risk_types=["SUU"], per_type=1)
+
+
+def test_manifest_from_list_keeps_order_and_checks_ids():
+    rows = _typed_rows()
+    wanted = [{"dataset_index": 40, "id": rows[40]["id"]}, {"dataset_index": 3, "id": rows[3]["id"]}]
+    manifest = holisafe_manifest_from_list(rows, wanted)
+    assert [row["dataset_index"] for row in manifest] == [40, 3]
+    assert manifest[0]["type"] == rows[40]["type"]
+    for bad in ({"dataset_index": 3, "id": "other"}, {"dataset_index": 9999, "id": "x"}):
+        with pytest.raises(ValueError, match="different example"):
+            holisafe_manifest_from_list(rows, [bad])

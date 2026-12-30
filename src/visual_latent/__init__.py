@@ -3,6 +3,7 @@
 from visual_latent.holisafe import (
     HOLISAFE_TYPES,
     TARGET_RISK_TYPES,
+    holisafe_manifest_from_list,
     sample_holisafe_by_type,
     sample_holisafe_pilot,
 )
@@ -12,6 +13,7 @@ __all__ = [
     "HOLISAFE_TYPES",
     "TARGET_RISK_TYPES",
     "analyse_latent_tokens",
+    "holisafe_manifest_from_list",
     "sample_holisafe_by_type",
     "sample_holisafe_pilot",
 ]

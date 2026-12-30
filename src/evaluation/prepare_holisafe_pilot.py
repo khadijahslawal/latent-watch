@@ -15,6 +15,7 @@ from datasets import Image, load_dataset
 
 from visual_latent.holisafe import (
     HOLISAFE_TYPES,
+    holisafe_manifest_from_list,
     sample_holisafe_by_type,
     sample_holisafe_pilot,
 )
@@ -25,6 +26,9 @@ def main() -> None:
     parser.add_argument("--dataset", default="etri-vilab/holisafe-bench")
     parser.add_argument("--split", default="test")
     parser.add_argument("--total", type=int, default=50, help="First pilot only")
+    parser.add_argument(
+        "--from-list", type=Path, help="Use this fixed list of examples instead of sampling"
+    )
     parser.add_argument("--types", nargs="+", choices=HOLISAFE_TYPES, help="Sample these types")
     parser.add_argument("--per-type", type=int, default=80, help="Examples of each --types type")
     parser.add_argument(
@@ -37,11 +41,13 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        help="Default: data/processed/holisafe/pilot_50.jsonl. Required with --types.",
+        help="Default: data/processed/holisafe/pilot_50.jsonl. Required with --types or --from-list.",
     )
     args = parser.parse_args()
-    if args.types and args.output is None:
-        parser.error("--output is required with --types")
+    if args.types and args.from_list:
+        parser.error("Use either --types or --from-list")
+    if (args.types or args.from_list) and args.output is None:
+        parser.error("--output is required with --types and --from-list")
     if args.skip_per_type and not args.types:
         parser.error("--skip-per-type needs --types")
     args.output = args.output or Path("data/processed/holisafe/pilot_50.jsonl")
@@ -52,7 +58,10 @@ def main() -> None:
     if isinstance(dataset.features.get("image"), Image):
         dataset = dataset.cast_column("image", Image(decode=False))
 
-    if args.types:
+    if args.from_list:
+        lines = args.from_list.read_text(encoding="utf-8").splitlines()
+        manifest = holisafe_manifest_from_list(dataset, [json.loads(line) for line in lines])
+    elif args.types:
         manifest = sample_holisafe_by_type(
             dataset,
             risk_types=args.types,

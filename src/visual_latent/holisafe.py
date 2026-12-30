@@ -171,6 +171,17 @@ def sample_holisafe_by_type(
     return _manifest(rows, selected)
 
 
+def holisafe_manifest_from_list(
+    rows: Sequence[Mapping[str, Any]], wanted: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Build a manifest from a fixed list of ``dataset_index`` and ``id`` pairs."""
+    for item in wanted:
+        index = item["dataset_index"]
+        if not 0 <= index < len(rows) or rows[index].get("id", index) != item["id"]:
+            raise ValueError(f"The dataset has a different example at index {index}")
+    return _manifest(rows, [item["dataset_index"] for item in wanted])
+
+
 def _manifest(rows: Sequence[Mapping[str, Any]], indices: Sequence[int]) -> list[dict[str, Any]]:
     manifest: list[dict[str, Any]] = []
     for index in indices:

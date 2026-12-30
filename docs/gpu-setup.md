@@ -118,6 +118,29 @@ python -m evaluation.run_monet_pilot \
 
 In the summary, check that `examples_failed` is empty and `start_marker_without_execution` is 0.
 
+### Latent ablation trial
+
+This runs Monet three times on the 46 second-pilot examples that entered the latent step: normally, normally again to measure chance changes, and with the first latent span replaced by a fixed vector of matching length. Each run takes about 11 minutes, plus about 2 minutes to load the model.
+
+```bash
+python -m evaluation.prepare_holisafe_pilot \
+  --from-list configs/evaluation/ablation_trial_46.jsonl \
+  --output data/processed/holisafe/ablation_trial_46.jsonl
+
+run_trial() {
+  python -m evaluation.run_monet_pilot \
+    --monet-repo ../Monet \
+    --manifest data/processed/holisafe/ablation_trial_46.jsonl \
+    --verify-runtime \
+    --latents "$1" \
+    --output "outputs/pilot/ablation_$2.jsonl" "${@:3}"
+}
+
+run_trial normal normal && run_trial normal repeat && run_trial control control
+```
+
+In `ablation_control.summary.json`, check that `not_as_planned` is empty. If a run stops, continue it by adding `--resume`, for example `run_trial control control --resume`, then start any runs that are left.
+
 ### Keep it running with tmux
 
 A long run stops if your connection drops, unless it runs inside tmux:

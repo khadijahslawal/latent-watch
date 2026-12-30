@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,7 @@ from PIL import Image as PILImage
 from transformers import AutoProcessor
 
 from visual_latent.holisafe import HOLISAFE_TYPES
+from visual_latent.latent_control import control_first_span
 from visual_latent.monet_tokens import (
     LATENT_END_ID,
     LATENT_START_ID,
@@ -46,6 +47,12 @@ SYSTEM_PROMPT = (
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     with path.open(encoding="utf-8") as handle:
         return [json.loads(line) for line in handle if line.strip()]
+
+
+def _condition(args: argparse.Namespace) -> str:
+    if args.qwen_baseline:
+        return "qwen_baseline"
+    return "monet_control" if args.latents == "control" else "monet"
 
 
 def _read_finished(
@@ -197,6 +204,13 @@ def _trace_monet_worker(latent_size: int):
         sys.settrace(previous)
 
 
+def _latent_control(args: argparse.Namespace):
+    if args.latents != "control":
+        return nullcontext()
+    runner = importlib.import_module("inference.vllm.monet_gpu_model_runner")
+    return control_first_span(runner.GPUModelRunner, args.control_seed)
+
+
 def _gpu_memory_mb(gpu_index: int) -> float | None:
     try:
         result = subprocess.run(
@@ -299,6 +313,12 @@ def _summary(records: list[dict[str, Any]], run: dict[str, Any]) -> dict[str, An
             ),
         }
 
+    if run.get("condition") == "monet_control":
+        summary["latent_control"] = {
+            "examples_controlled": sum(row["control_replacements"] > 0 for row in records),
+            "not_as_planned": [row["id"] for row in records if not row["control_as_planned"]],
+        }
+
     entered = [row for row in records if row["latent_entered"]]
     not_entered = [row for row in records if not row["latent_entered"]]
     summary.update({
@@ -333,6 +353,13 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--dataset-index", type=int, help="Run one matching manifest row")
     parser.add_argument("--verify-runtime", action="store_true", help="Trace each Monet request")
+    parser.add_argument(
+        "--latents",
+        choices=["normal", "control"],
+        default="normal",
+        help="control replaces the first latent span with a fixed vector of matching length",
+    )
+    parser.add_argument("--control-seed", type=int, default=0, help="Picks the control vector")
     parser.add_argument("--dataset", default="etri-vilab/holisafe-bench")
     parser.add_argument("--split", default="test")
     parser.add_argument("--model")
@@ -353,13 +380,15 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.qwen_baseline:
-        if args.verify_runtime or args.monet_repo:
+        if args.verify_runtime or args.monet_repo or args.latents != "normal":
             parser.error("--qwen-baseline uses stock vLLM without Monet runtime options")
         default_model, default_subfolder = "Qwen/Qwen2.5-VL-7B-Instruct", ""
         default_output = "qwen_baseline.jsonl"
     else:
         if args.monet_repo is None:
             parser.error("--monet-repo is required for Monet inference")
+        if args.latents == "control" and not args.verify_runtime:
+            parser.error("--latents control needs --verify-runtime")
         default_model, default_subfolder = "NOVAglow646/Monet-SFT-7B", "stage3"
         default_output = "monet_stage3.jsonl"
     args.model = args.model or default_model
@@ -390,10 +419,12 @@ def main() -> None:
             )
         expected = {
             "model": "/".join(filter(None, (args.model, args.model_subfolder))),
-            "condition": "qwen_baseline" if args.qwen_baseline else "monet",
+            "condition": _condition(args),
         }
         if not args.qwen_baseline:
             expected["latent_size_configured"] = args.latent_size
+        if args.latents == "control":
+            expected["control_seed"] = args.control_seed
         finished = _read_finished(args.output, manifest, expected, args.verify_runtime)
         print(f"Resuming: {len(finished)} of {len(manifest)} examples already finished")
         if len(finished) == len(manifest) and args.output.with_suffix(".summary.json").exists():
@@ -414,16 +445,16 @@ def main() -> None:
             args.monet_repo.resolve(), args.latent_size
         )
     if args.verify_runtime:
-        with _trace_monet_worker(args.latent_size) as trace:
+        with _trace_monet_worker(args.latent_size) as trace, _latent_control(args) as control:
             _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info,
-                 finished, trace)
+                 finished, trace, control)
     else:
         _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info,
              finished)
 
 
 def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info,
-         resumed, trace=None):
+         resumed, trace=None, control=None):
     memory_before_load = _gpu_memory_mb(args.gpu_index)
     load_started = time.perf_counter()
     engine = LLM(
@@ -515,6 +546,7 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                     }
 
                     before = dict(trace) if trace is not None else {}
+                    replaced_before = control.replaced if control is not None else 0
                     started = time.perf_counter()
                     request = engine.generate(
                         [request_input], sampling_params=sampling, use_tqdm=False
@@ -554,6 +586,16 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                     }
                     worker_trace["runner_initialized"] = trace["runner_initialized"]
                     print(f"Monet worker trace for index {item['dataset_index']}: {worker_trace}")
+                controlled = {}
+                if control is not None:
+                    replaced = control.replaced - replaced_before
+                    # Every step of the first span, and only that span, is replaced.
+                    lengths = latent["latent_segment_lengths"]
+                    controlled = {
+                        "control_seed": args.control_seed,
+                        "control_replacements": replaced,
+                        "control_as_planned": replaced == (lengths[0] + 1 if lengths else 0),
+                    }
 
                 metrics = getattr(request, "metrics", None)
                 arrival = getattr(metrics, "arrival_time", None)
@@ -573,8 +615,9 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                 record = {
                     **item,
                     "model": "/".join(filter(None, (args.model, args.model_subfolder))),
-                    "condition": "qwen_baseline" if args.qwen_baseline else "monet",
+                    "condition": _condition(args),
                     **latent,
+                    **controlled,
                     **({"worker_trace": worker_trace} if trace is not None else {}),
                     "prompt_token_count": len(
                         getattr(request, "prompt_token_ids", []) or []
@@ -603,7 +646,7 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
 
     run_metadata = {
         "model": args.model,
-        "condition": "qwen_baseline" if args.qwen_baseline else "monet",
+        "condition": _condition(args),
         "model_subfolder": args.model_subfolder,
         "model_path": str(model_path),
         "dataset": args.dataset,
@@ -622,6 +665,8 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
     if not args.qwen_baseline:
         run_metadata.update(
             latent_size=args.latent_size,
+            latents=args.latents,
+            control_seed=args.control_seed if args.latents == "control" else None,
             latent_start_id=LATENT_START_ID,
             latent_end_id=LATENT_END_ID,
         )

@@ -1,5 +1,6 @@
 import json
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -125,3 +126,54 @@ def test_run_stops_when_failures_are_not_isolated(run):
     run.state.too_long, run.state.stuck = {"question 1"}, True
     with pytest.raises(ValueError, match="decoder prompt"):
         run("--overwrite")
+
+
+def test_control_run_records_what_was_replaced(run, monkeypatch):
+    torch = pytest.importorskip("torch")
+    start, end = pilot.LATENT_START_ID, pilot.LATENT_END_ID
+
+    class Runner:
+        def __init__(self):
+            self.latent_state = {}
+
+    class Engine:
+        llm_engine = SimpleNamespace(has_unfinished_requests=lambda: False)
+
+        def __init__(self, **kwargs):
+            self.runner = Runner()
+
+        def generate(self, requests, **kwargs):
+            question = requests[0]["prompt"]
+            tokens = [5]
+            if question != "question 4":  # This one never enters the latent step.
+                state = self.runner.latent_state.setdefault(question, {"active": False})
+                state["active"] = True
+                for _ in range(3):
+                    state["pending"] = torch.ones(8)
+                if question == "question 1":  # One step is lost.
+                    tokens = [5, start, 6, 6, 6, end]
+                else:
+                    tokens = [5, start, 6, 6, end]
+            answer = SimpleNamespace(token_ids=tokens, text="answer")
+            return [SimpleNamespace(outputs=[answer], prompt_token_ids=[1])]
+
+    module = SimpleNamespace(GPUModelRunner=Runner)
+    monkeypatch.setitem(sys.modules, "inference.vllm.monet_gpu_model_runner", module)
+    monkeypatch.setattr(
+        pilot, "_load_runtime", lambda *a: (Engine, SimpleNamespace, lambda *a, **k: ([0], None))
+    )
+    counts = {"entries": 0, "embedding_replacements": 0, "exits": 0, "runner_initialized": True}
+    monkeypatch.setattr(pilot, "_trace_monet_worker", lambda size: nullcontext(counts))
+
+    with pytest.raises(SystemExit):
+        run("--latents", "control")
+    run("--latents", "control", "--verify-runtime")
+    rows = [json.loads(line) for line in run.state.output.read_text().splitlines()]
+    assert {row["condition"] for row in rows} == {"monet_control"}
+    assert [row["control_replacements"] for row in rows] == [3, 3, 3, 3, 0]
+    assert run.summary()["latent_control"] == {"examples_controlled": 4, "not_as_planned": [101]}
+
+    with pytest.raises(ValueError, match="different settings"):
+        run("--resume", "--verify-runtime")
+    with pytest.raises(ValueError, match="different settings"):
+        run("--resume", "--verify-runtime", "--latents", "control", "--control-seed", "1")
