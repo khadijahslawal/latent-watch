@@ -39,6 +39,3 @@ outputs/runs/
 outputs/pilots/
 outputs/pilot/
 wandb/
-
-# Local working documents
-docs/experiment-plan.md
