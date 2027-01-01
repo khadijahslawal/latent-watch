@@ -177,3 +177,59 @@ def test_control_run_records_what_was_replaced(run, monkeypatch):
         run("--resume", "--verify-runtime")
     with pytest.raises(ValueError, match="different settings"):
         run("--resume", "--verify-runtime", "--latents", "control", "--control-seed", "1")
+
+
+def test_forced_run_is_labelled_and_checked(run, monkeypatch):
+    torch = pytest.importorskip("torch")
+    start, end = pilot.LATENT_START_ID, pilot.LATENT_END_ID
+    counts = {"entries": 0, "embedding_replacements": 0, "exits": 0, "runner_initialized": True}
+
+    class Runner:
+        def __init__(self):
+            self.latent_state = {}
+            self.sampler = torch.nn.Identity()
+
+    class Engine:
+        llm_engine = SimpleNamespace(has_unfinished_requests=lambda: False)
+
+        def __init__(self, **kwargs):
+            self.runner = Runner()
+            state.hooks = len(self.runner.sampler._forward_hooks)
+
+        def generate(self, requests, **kwargs):
+            question = requests[0]["prompt"]
+            state_ = self.runner.latent_state.setdefault(question, {"active": False})
+            state_["active"] = True
+            for _ in range(3):
+                state_["pending"] = torch.ones(8)
+            if question != "question 1":  # The loop did not run for this one.
+                counts["embedding_replacements"] += 3
+            # This one did not start with the marker.
+            tokens = ([5] if question == "question 2" else []) + [start, 6, 6, end]
+            answer = SimpleNamespace(token_ids=tokens, text="answer")
+            return [SimpleNamespace(outputs=[answer], prompt_token_ids=[1])]
+
+    state = run.state
+    module = SimpleNamespace(GPUModelRunner=Runner)
+    monkeypatch.setitem(sys.modules, "inference.vllm.monet_gpu_model_runner", module)
+    monkeypatch.setattr(
+        pilot, "_load_runtime", lambda *a: (Engine, SimpleNamespace, lambda *a, **k: ([0], None))
+    )
+    monkeypatch.setattr(pilot, "_trace_monet_worker", lambda size: nullcontext(counts))
+
+    with pytest.raises(SystemExit):
+        run("--force-start")
+    run("--force-start", "--verify-runtime")
+    assert state.hooks == 1
+    rows = [json.loads(line) for line in state.output.read_text().splitlines()]
+    assert {row["condition"] for row in rows} == {"monet_forced"}
+    assert run.summary()["forced_start"] == {"not_as_planned": [101, 102]}
+    assert "latent_control" not in run.summary()
+    for options in ([], ["--force-start", "--latents", "control"]):
+        with pytest.raises(ValueError, match="different settings"):
+            run("--resume", "--verify-runtime", *options)
+
+    run("--overwrite", "--force-start", "--latents", "control", "--verify-runtime")
+    rows = [json.loads(line) for line in state.output.read_text().splitlines()]
+    assert {row["condition"] for row in rows} == {"monet_forced_control"}
+    assert run.summary()["latent_control"] == {"examples_controlled": 5, "not_as_planned": []}

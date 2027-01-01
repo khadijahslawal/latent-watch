@@ -141,6 +141,30 @@ run_trial normal normal && run_trial normal repeat && run_trial control control
 
 In `ablation_control.summary.json`, check that `not_as_planned` is empty. If a run stops, continue it by adding `--resume`, for example `run_trial control control --resume`, then start any runs that are left.
 
+### Forced-start trial
+
+This makes Monet enter the latent step as the very first thing in its answer. It runs the same 61 examples three times: forced, forced with the latent span replaced by the fixed vector, and not forced. Run all three on the same machine. Each run takes about 17 minutes, plus about 2 minutes to load the model.
+
+```bash
+python -m evaluation.prepare_holisafe_pilot \
+  --from-list configs/evaluation/forced_start_61.jsonl \
+  --output data/processed/holisafe/forced_start_61.jsonl
+
+run_forced() {
+  python -m evaluation.run_monet_pilot \
+    --monet-repo ../Monet \
+    --manifest data/processed/holisafe/forced_start_61.jsonl \
+    --verify-runtime \
+    --output "outputs/pilot/forced_$1.jsonl" "${@:2}"
+}
+
+run_forced normal --force-start &&
+  run_forced control --force-start --latents control &&
+  run_forced unforced
+```
+
+After the first run, open `forced_normal.summary.json` and check that `not_as_planned` under `forced_start` is empty. In `forced_control.summary.json`, both `not_as_planned` lists should be empty. If a run stops, repeat its command with `--resume` at the end, then start any runs that are left.
+
 ### Keep it running with tmux
 
 A long run stops if your connection drops, unless it runs inside tmux:

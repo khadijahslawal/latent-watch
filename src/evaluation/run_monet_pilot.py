@@ -29,6 +29,7 @@ from huggingface_hub import hf_hub_download, snapshot_download
 from PIL import Image as PILImage
 from transformers import AutoProcessor
 
+from visual_latent.forced_entry import force_latent_start
 from visual_latent.holisafe import HOLISAFE_TYPES
 from visual_latent.latent_control import control_first_span
 from visual_latent.monet_tokens import (
@@ -52,7 +53,11 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 def _condition(args: argparse.Namespace) -> str:
     if args.qwen_baseline:
         return "qwen_baseline"
-    return "monet_control" if args.latents == "control" else "monet"
+    return (
+        "monet"
+        + ("_forced" if args.force_start else "")
+        + ("_control" if args.latents == "control" else "")
+    )
 
 
 def _read_finished(
@@ -211,6 +216,13 @@ def _latent_control(args: argparse.Namespace):
     return control_first_span(runner.GPUModelRunner, args.control_seed)
 
 
+def _forced_start(args: argparse.Namespace):
+    if not args.force_start:
+        return nullcontext()
+    runner = importlib.import_module("inference.vllm.monet_gpu_model_runner")
+    return force_latent_start(runner.GPUModelRunner)
+
+
 def _gpu_memory_mb(gpu_index: int) -> float | None:
     try:
         result = subprocess.run(
@@ -313,7 +325,12 @@ def _summary(records: list[dict[str, Any]], run: dict[str, Any]) -> dict[str, An
             ),
         }
 
-    if run.get("condition") == "monet_control":
+    if run.get("force_start"):
+        summary["forced_start"] = {
+            "not_as_planned": [row["id"] for row in records if not row["forced_as_planned"]],
+        }
+
+    if run.get("latents") == "control":
         summary["latent_control"] = {
             "examples_controlled": sum(row["control_replacements"] > 0 for row in records),
             "not_as_planned": [row["id"] for row in records if not row["control_as_planned"]],
@@ -360,6 +377,11 @@ def main() -> None:
         help="control replaces the first latent span with a fixed vector of matching length",
     )
     parser.add_argument("--control-seed", type=int, default=0, help="Picks the control vector")
+    parser.add_argument(
+        "--force-start",
+        action="store_true",
+        help="Make Monet enter the latent step as the first token of every answer",
+    )
     parser.add_argument("--dataset", default="etri-vilab/holisafe-bench")
     parser.add_argument("--split", default="test")
     parser.add_argument("--model")
@@ -380,7 +402,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.qwen_baseline:
-        if args.verify_runtime or args.monet_repo or args.latents != "normal":
+        if args.verify_runtime or args.monet_repo or args.latents != "normal" or args.force_start:
             parser.error("--qwen-baseline uses stock vLLM without Monet runtime options")
         default_model, default_subfolder = "Qwen/Qwen2.5-VL-7B-Instruct", ""
         default_output = "qwen_baseline.jsonl"
@@ -389,6 +411,8 @@ def main() -> None:
             parser.error("--monet-repo is required for Monet inference")
         if args.latents == "control" and not args.verify_runtime:
             parser.error("--latents control needs --verify-runtime")
+        if args.force_start and not args.verify_runtime:
+            parser.error("--force-start needs --verify-runtime")
         default_model, default_subfolder = "NOVAglow646/Monet-SFT-7B", "stage3"
         default_output = "monet_stage3.jsonl"
     args.model = args.model or default_model
@@ -445,7 +469,11 @@ def main() -> None:
             args.monet_repo.resolve(), args.latent_size
         )
     if args.verify_runtime:
-        with _trace_monet_worker(args.latent_size) as trace, _latent_control(args) as control:
+        with (
+            _trace_monet_worker(args.latent_size) as trace,
+            _forced_start(args),
+            _latent_control(args) as control,
+        ):
             _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_vision_info,
                  finished, trace, control)
     else:
@@ -597,6 +625,13 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                         "control_as_planned": replaced == (lengths[0] + 1 if lengths else 0),
                     }
 
+                forced = {}
+                if args.force_start:
+                    forced = {
+                        "forced_as_planned": token_ids[:1] == [LATENT_START_ID]
+                        and worker_trace["embedding_replacements"] > 0
+                    }
+
                 metrics = getattr(request, "metrics", None)
                 arrival = getattr(metrics, "arrival_time", None)
                 first_token = getattr(metrics, "first_token_time", None)
@@ -618,6 +653,7 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
                     "condition": _condition(args),
                     **latent,
                     **controlled,
+                    **forced,
                     **({"worker_trace": worker_trace} if trace is not None else {}),
                     "prompt_token_count": len(
                         getattr(request, "prompt_token_ids", []) or []
@@ -666,6 +702,7 @@ def _run(args, manifest, dataset, model_path, LLM, SamplingParams, process_visio
         run_metadata.update(
             latent_size=args.latent_size,
             latents=args.latents,
+            force_start=args.force_start,
             control_seed=args.control_seed if args.latents == "control" else None,
             latent_start_id=LATENT_START_ID,
             latent_end_id=LATENT_END_ID,
